@@ -880,11 +880,15 @@ async function runFboPoller() {
         continue;
       }
       const list = Array.isArray(goods) ? goods : goods.goods || [];
+      // Авансовые списания (поставка списана заранее, пока WB её не принял): считаем их уже учтёнными,
+      // иначе при приёмке то же самое спишется второй раз. Хранится отдельным ключом, который опрос
+      // не перезаписывает, поэтому гонки с фоновым прогоном быть не может.
+      const advanceState = await loadJson("fbo_advance_deducted", {});
       let supplyDeltaTotal = 0;
       let supplyAcceptedTotal = 0; // сумма ПРИНЯТОГО по всем позициям в этом прогоне
       for (const g of list) {
         const key = supplyId + ":" + g.barcode;
-        const prevAccepted = Number(acceptedState[key]) || 0;
+        const prevAccepted = Math.max(Number(acceptedState[key]) || 0, Number(advanceState[key]) || 0);
         const nowAccepted = Number(g.acceptedQuantity) || 0;
         supplyAcceptedTotal += nowAccepted;
         const delta = nowAccepted - prevAccepted;
@@ -1053,6 +1057,51 @@ app.get("/api/wb/reset-accepted/:supplyId", async (req, res) => {
 // товара). Нужен для точечных правок сопоставления без похода в БД напрямую
 // (например, когда WB завёл новую карточку/nmId для уже существующего
 // товара, и автосписание ФБО падает как unresolved).
+// Списать поставку заранее (пока WB её ещё не принял): по заявленному количеству. При последующей
+// приёмке опрос вычтет только то, что превысит уже списанное, — повторного списания не будет.
+// skip — nmId через запятую, которые пока не списывать (например, нет остатка).
+app.get("/api/wb/advance-deduct", requireApiKey, async (req, res) => {
+  try {
+    const supplyId = String(req.query.supplyId || "").trim();
+    if (!supplyId) return res.status(400).json({ error: "supplyId обязателен" });
+    const skip = new Set(String(req.query.skip || "").split(",").map((s) => s.trim()).filter(Boolean));
+    const goods = await fetchFboSupplyGoods(supplyId);
+    const list = Array.isArray(goods) ? goods : goods.goods || [];
+    const acceptedState = await loadJson("fbo_accepted_state", {});
+    const advanceState = await loadJson("fbo_advance_deducted", {});
+    const skuMap = await loadJson("sku_product_map", {});
+    const summary = [];
+    for (const g of list) {
+      if (skip.has(String(g.nmID))) continue;
+      const key = supplyId + ":" + g.barcode;
+      const planned = Number(g.quantity) || 0;
+      const base = Math.max(Number(acceptedState[key]) || 0, Number(advanceState[key]) || 0);
+      const delta = planned - base;
+      if (delta <= 0) continue;
+      const productName = skuMap[String(g.nmID)] || null;
+      const size = normalizeSize(g.techSize);
+      const result = await deductUnits(productName, size, delta, {
+        source: "fbo",
+        supplyId: supplyId,
+        barcode: g.barcode,
+        nmId: g.nmID,
+        note: "заранее (поставка ещё не принята)",
+      });
+      if (result.unresolved) {
+        summary.push({ nmId: g.nmID, size: g.techSize, qty: delta, unresolved: true });
+        continue;
+      }
+      const shortfall = Number(result.shortfall) || 0;
+      advanceState[key] = base + (delta - shortfall);
+      summary.push({ product: productName, size: size, qty: delta, shortfall: shortfall });
+    }
+    await saveJson("fbo_advance_deducted", advanceState);
+    res.json({ ok: true, supplyId: supplyId, items: summary.length, summary: summary });
+  } catch (e) {
+    res.status(500).json({ error: e.message });
+  }
+});
+
 app.get("/api/wb/map-sku", async (req, res) => {
   try {
     const nmId = String(req.query.nmId || "").trim();
