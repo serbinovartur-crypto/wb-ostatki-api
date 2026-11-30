@@ -615,6 +615,27 @@ async function deductUnits(productName, size, qty, context) {
   );
 }
 
+// Вернуть на склад недопринятое (когда поставка была списана заранее по заявке, а WB принял меньше).
+// Возвращаем в "неупакованные" — физически товар вернулся на склад, упакованным он уже не считается.
+async function returnUnits(productName, size, qty, context) {
+  const unpacked = await loadJson("stock_unpacked", {});
+  if (!unpacked[productName]) unpacked[productName] = {};
+  unpacked[productName][size] = (Number(unpacked[productName][size]) || 0) + qty;
+  await saveJson("stock_unpacked", unpacked);
+  return await appendDeductionLog(
+    Object.assign(
+      {
+        product: productName,
+        size: size,
+        qty: qty,
+        returned: true,
+        note: "возврат на склад: WB принял меньше, чем списано заранее",
+      },
+      context
+    )
+  );
+}
+
 async function fetchAllFbsSupplies() {
   let next = 0;
   let all = [];
@@ -921,6 +942,29 @@ async function runFboPoller() {
       // в ноябре) — поставка, которую WB менял в последние 48 часов, "устоявшейся" не считается.
       const lastTouch = Date.parse(supply.updatedDate || supply.factDate || supply.supplyDate || "");
       const quietLongEnough = isNaN(lastTouch) ? true : Date.now() - lastTouch > 48 * 3600 * 1000;
+      // Приёмка закончилась (WB что-то принял и 48 часов ничего не менял), а списано заранее было больше,
+      // чем принято (обезличка, пересорт и т.п.) — недопринятое возвращаем на склад.
+      if (quietLongEnough && supplyAcceptedTotal > 0) {
+        for (const g of list) {
+          const key = supplyId + ":" + g.barcode;
+          const adv = Number(advanceState[key]) || 0;
+          const acc = Number(g.acceptedQuantity) || 0;
+          if (adv <= acc) continue;
+          const productName = skuMap[String(g.nmID)] || null;
+          const size = normalizeSize(g.techSize);
+          if (!productName || !size) continue;
+          await returnUnits(productName, size, adv - acc, {
+            source: "fbo_return",
+            supplyId: supplyId,
+            barcode: g.barcode,
+            nmId: g.nmID,
+          });
+          const fresh = await loadJson("fbo_advance_deducted", {});
+          fresh[key] = acc;
+          await saveJson("fbo_advance_deducted", fresh);
+          advanceState[key] = acc;
+        }
+      }
       if (seenState[String(supplyId)] && supplyDeltaTotal === 0 && supplyAcceptedTotal > 0 && quietLongEnough) {
         settledState[String(supplyId)] = new Date().toISOString();
       }
