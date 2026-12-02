@@ -556,7 +556,14 @@ const BRAK_FALLBACK = {
 // не пишем, и отмечаем insufficient, чтобы это было видно в журнале.
 // Возвращает итоговую запись журнала — вызывающий код использует её, чтобы
 // понять, сколько реально списалось (для уведомлений в Telegram).
+// Товары, которые пользователь не ведёт в остатках (получает и сразу отгружает) — по ним ничего не
+// списываем и не пишем в журнал, чтобы не было ложных "не хватило" и уведомлений.
+const IGNORED_PRODUCTS = new Set(["Перчатки_тяк_01", "Перчатки_тяк_02", "Перчатки_тяк_03", "Перчатки_тяк_04"]);
+
 async function deductUnits(productName, size, qty, context) {
+  if (productName && IGNORED_PRODUCTS.has(productName)) {
+    return { ignored: true, product: productName, size: size, qty: qty, fromPacked: 0, fromUnpacked: 0, fromBrak: 0, insufficient: false, shortfall: 0 };
+  }
   if (!productName || !size) {
     return await appendDeductionLog(
       Object.assign(
