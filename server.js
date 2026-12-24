@@ -558,7 +558,22 @@ const BRAK_FALLBACK = {
 // понять, сколько реально списалось (для уведомлений в Telegram).
 // Товары, которые пользователь не ведёт в остатках (получает и сразу отгружает) — по ним ничего не
 // списываем и не пишем в журнал, чтобы не было ложных "не хватило" и уведомлений.
-const IGNORED_PRODUCTS = new Set(["Перчатки_тяк_01", "Перчатки_тяк_02", "Перчатки_тяк_03", "Перчатки_тяк_04"]);
+const IGNORED_PRODUCTS = new Set(["Перчатки_тяк_03", "Перчатки_тяк_04"]);
+
+// Резервный складской источник, если у карточки WB не осталось нужного размера.
+// Для 01/02 размеры WB сдвинуты на +2 относительно внутреннего товара,
+// поэтому при списании переводим размер WB обратно на два шага.
+const DEDUCTION_FALLBACKS = {
+  "Перч_Кит_Б/Рисунка_07": [{ product: "Перчатки_10", sizeOffset: 0 }],
+  "Перчатки_тяк_01": [{ product: "Перчатки_10", sizeOffset: -2 }],
+  "Перчатки_тяк_02": [{ product: "Перч_Кит_полоска_06", sizeOffset: -2 }],
+};
+
+function getFallbackSize(size, offset) {
+  const numeric = Number(String(size).replace(",", "."));
+  if (!Number.isFinite(numeric)) return null;
+  return String(Number((numeric + offset).toFixed(1)));
+}
 
 async function deductUnits(productName, size, qty, context) {
   if (productName && IGNORED_PRODUCTS.has(productName)) {
@@ -578,7 +593,7 @@ async function deductUnits(productName, size, qty, context) {
   if (!unpacked[productName]) unpacked[productName] = { S: 0, M: 0, L: 0, XL: 0, XXL: 0 };
 
   const have = Number(packed[productName][size]) || 0;
-  const fromPacked = Math.min(have, qty);
+  let fromPacked = Math.min(have, qty);
   packed[productName][size] = have - fromPacked;
 
   let remaining = qty - fromPacked;
@@ -588,6 +603,42 @@ async function deductUnits(productName, size, qty, context) {
     fromUnpacked = Math.min(haveU, remaining);
     unpacked[productName][size] = haveU - fromUnpacked;
     remaining -= fromUnpacked;
+  }
+
+  const fallbackDetails = [];
+  if (remaining > 0) {
+    for (const fallback of DEDUCTION_FALLBACKS[productName] || []) {
+      const fallbackSize = getFallbackSize(size, fallback.sizeOffset || 0);
+      if (!fallbackSize) continue;
+      const fallbackProduct = fallback.product;
+      if (!packed[fallbackProduct]) packed[fallbackProduct] = {};
+      if (!unpacked[fallbackProduct]) unpacked[fallbackProduct] = {};
+
+      const fallbackPackedHave = Number(packed[fallbackProduct][fallbackSize]) || 0;
+      const fallbackFromPacked = Math.min(fallbackPackedHave, remaining);
+      packed[fallbackProduct][fallbackSize] = fallbackPackedHave - fallbackFromPacked;
+      remaining -= fallbackFromPacked;
+
+      let fallbackFromUnpacked = 0;
+      if (remaining > 0) {
+        const fallbackUnpackedHave = Number(unpacked[fallbackProduct][fallbackSize]) || 0;
+        fallbackFromUnpacked = Math.min(fallbackUnpackedHave, remaining);
+        unpacked[fallbackProduct][fallbackSize] = fallbackUnpackedHave - fallbackFromUnpacked;
+        remaining -= fallbackFromUnpacked;
+      }
+
+      fromPacked += fallbackFromPacked;
+      fromUnpacked += fallbackFromUnpacked;
+      if (fallbackFromPacked || fallbackFromUnpacked) {
+        fallbackDetails.push({
+          product: fallbackProduct,
+          size: fallbackSize,
+          fromPacked: fallbackFromPacked,
+          fromUnpacked: fallbackFromUnpacked,
+        });
+      }
+      if (remaining <= 0) break;
+    }
   }
 
   await saveJson("stock_packed", packed);
@@ -614,6 +665,7 @@ async function deductUnits(productName, size, qty, context) {
         fromPacked: fromPacked,
         fromUnpacked: fromUnpacked,
         fromBrak: fromBrak,
+        fallbackDetails: fallbackDetails,
         insufficient: remaining > 0,
         shortfall: remaining,
       },
