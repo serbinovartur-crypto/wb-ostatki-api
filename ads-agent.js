@@ -415,7 +415,7 @@ module.exports = function initAdsAgent(deps) {
           ev.push({ at: at, type: "bid_new", campaignId: c.id, nmID: b.nmID, text: label(c) + ": добавлена карточка " + (b.vendorCode || b.nmID) + " со ставкой " + b.rec + "/" + b.search });
           return;
         }
-        if (pb.rec !== b.rec || pb.search !== b.search) {
+        if ((p.recommendations && c.recommendations && pb.rec !== b.rec) || (p.search && c.search && pb.search !== b.search)) {
           ev.push({
             at: at, type: "bid", campaignId: c.id, name: c.name, nmID: b.nmID, vendorCode: b.vendorCode,
             old: pb.rec + "/" + pb.search, new: b.rec + "/" + b.search,
@@ -440,6 +440,29 @@ module.exports = function initAdsAgent(deps) {
     });
     return ev;
   }
+
+  // One-time reclassification. Preserve the original events for audit.
+  async function classifyV3Transition(){
+    const at="2026-12-26T10:00:01.584Z";
+    const migration="ads_v3_transition";
+    if(await loadJson(migration,null))return;
+    const journal=await loadJson("ads_journal",[]);
+    const changed=journal.filter(e=>e.at===at&&["bid","schema_change"].includes(e.type));
+    if(changed.length!==13)return;
+    for(const e of changed){
+      if(e.type==="schema_change")continue;
+      e.original={type:e.type,text:e.text};
+      e.type="schema_change";
+      e.text="WB API v3: отключённая зона без ставки, настройка не менялась";
+    }
+    await saveJson("ads_journal",journal);
+    const history=await loadJson("ads_hypotheses",{});
+    const excluded=Object.values(history).filter(h=>h.at===at);
+    for(const h of excluded)h.state="excluded_schema_change";
+    await saveJson("ads_hypotheses",history);
+    await saveJson(migration,{at,reclassified:changed.length,excluded:excluded.length});
+  }
+  classifyV3Transition().catch(()=>console.error("ads v3 transition classification failed"));
 
   // ---- запуск с защитой от параллельных вызовов ---------------------------
   async function safeCollect() {
