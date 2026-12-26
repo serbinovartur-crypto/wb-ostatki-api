@@ -1323,7 +1323,7 @@ app.get("/api/wb/run-fbo-now", requireApiKey, async (req, res) => {
 // отдельно на поиск и отдельно на рекомендации (см. settings.placements) —
 // нас интересуют только те, что бьют по рекомендательным полкам.
 const WB_ADV_COUNT_URL = "https://advert-api.wildberries.ru/adv/v1/promotion/count";
-const WB_ADV_ADVERTS_URL = "https://advert-api.wildberries.ru/api/advert/v2/adverts";
+const WB_ADV_ADVERTS_URL = "https://advert-api.wildberries.ru/api/advert/v3/adverts";
 const WB_ADV_ACTIVE_STATUS = 9; // по документации WB API: 9 = кампания активна прямо сейчас
 
 async function fetchActiveRecommendationNmIds() {
@@ -1348,14 +1348,14 @@ async function fetchActiveRecommendationNmIds() {
   const nmIds = new Set();
   for (let i = 0; i < activeAdvertIds.length; i += 50) {
     const batch = activeAdvertIds.slice(i, i + 50);
-    const url = WB_ADV_ADVERTS_URL + "?ids=" + batch.join(",");
+    const url = WB_ADV_ADVERTS_URL + "?advertIds=" + batch.join(",");
     const res = await wbFetch(url, { headers: { Authorization: WB_API_TOKEN } });
     if (!res.ok) {
       const text = await res.text().catch(() => "");
       throw new Error("WB Adv API (adverts) ответил " + res.status + ": " + text);
     }
     const json = await res.json();
-    (json.adverts || []).forEach(function (advert) {
+    (json.adverts || []).map(require("./ads-agent").fromAdvertV3).forEach(function (advert) {
       const recomEnabled = advert.settings && advert.settings.placements && advert.settings.placements.recommendations;
       if (!recomEnabled) return;
       (advert.nm_settings || []).forEach(function (ns) { nmIds.add(Number(ns.nm_id)); });
@@ -1379,10 +1379,10 @@ async function fetchAdsSnapshot(ownNmIds) {
   });
   const campaigns = [];
   for (let i = 0; i < ids.length; i += 50) {
-    const r = await wbFetch(WB_ADV_ADVERTS_URL + "?ids=" + ids.slice(i, i + 50).join(","), { headers: { Authorization: WB_API_TOKEN } });
+    const r = await wbFetch(WB_ADV_ADVERTS_URL + "?advertIds=" + ids.slice(i, i + 50).join(","), { headers: { Authorization: WB_API_TOKEN } });
     if (!r.ok) throw new Error("WB Adv API (adverts) ответил " + r.status);
     const j = await r.json();
-    (j.adverts || []).forEach(function (a) {
+    (j.adverts || []).map(require("./ads-agent").fromAdvertV3).forEach(function (a) {
       const bids = [];
       (a.nm_settings || []).forEach(function (ns) {
         if (!own.has(Number(ns.nm_id))) return;
@@ -1466,10 +1466,10 @@ app.get("/api/ads/raw", requireApiKey, async (req, res) => {
     out.idsFetched = ids;
     out.adverts = [];
     for (let i = 0; i < ids.length; i += 50) {
-      const r = await wbFetch(WB_ADV_ADVERTS_URL + "?ids=" + ids.slice(i, i + 50).join(","), { headers: { Authorization: WB_API_TOKEN } });
+      const r = await wbFetch(WB_ADV_ADVERTS_URL + "?advertIds=" + ids.slice(i, i + 50).join(","), { headers: { Authorization: WB_API_TOKEN } });
       const t = await r.text();
       if (!r.ok) { out.advertsError = r.status + ": " + t.slice(0, 500); break; }
-      try { out.adverts = out.adverts.concat(JSON.parse(t).adverts || []); } catch (e) { out.advertsError = "не JSON: " + t.slice(0, 300); }
+      try { out.adverts = out.adverts.concat((JSON.parse(t).adverts || []).map(require("./ads-agent").fromAdvertV3)); } catch (e) { out.advertsError = "не JSON: " + t.slice(0, 300); }
     }
     if (req.query.stats === "1" && ids.length) {
       try {
