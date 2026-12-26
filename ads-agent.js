@@ -14,7 +14,7 @@ module.exports = function initAdsAgent(deps) {
 
   const ADV = "https://advert-api.wildberries.ru";
   const COUNT_URL = ADV + "/adv/v1/promotion/count";
-  const ADVERTS_URL = ADV + "/api/advert/v2/adverts";
+  const ADVERTS_URL = ADV + "/api/advert/v3/adverts";
   const BALANCE_URL = ADV + "/adv/v1/balance";
   const BUDGET_URL = ADV + "/api/advert/v2/budget";
   const FULLSTATS_URL = ADV + "/adv/v3/fullstats";
@@ -62,9 +62,9 @@ module.exports = function initAdsAgent(deps) {
     // 2) настройки кампаний, оставляем те, что касаются своих карточек
     const campaigns = [];
     for (let i = 0; i < ids.length; i += 50) {
-      const r = await getJson(ADVERTS_URL + "?ids=" + ids.slice(i, i + 50).join(","));
+      const r = await getJson(ADVERTS_URL + "?advertIds=" + ids.slice(i, i + 50).join(","));
       if (!r.ok) { errors.push("adverts " + r.status + ": " + r.text); continue; }
-      (r.json.adverts || []).forEach(function (a) {
+      (r.json.adverts || []).map(fromAdvertV3).forEach(function (a) {
         const bids = [];
         (a.nm_settings || []).forEach(function (ns) {
           const nm = Number(ns.nm_id);
@@ -100,6 +100,7 @@ module.exports = function initAdsAgent(deps) {
       await sleep(250);
     }
 
+    if (!campaigns.length && ids.length) throw Error("No mapped campaigns, keeping previous snapshot");
     // Приоритет: активные кампании, затем недавно менявшиеся (за 30 дней).
     // Остальные старые кампании на паузе остаются в снимке, но без бюджета/метрик.
     const monthAgo = Date.now() - 30 * 86400000;
@@ -276,7 +277,22 @@ module.exports = function initAdsAgent(deps) {
     // ключевые фразы внутри кампаний (WB normquery): копим по дням, чтобы оценивать ключи по всей воронке.
     try { await collectKeywords(campaigns.filter(isRelevant), errors); } catch (e) { errors.push("keywords: " + e.message); }
     try { await refreshReports(campaigns.filter(isRelevant),errors,false); } catch(e){errors.push("placements: "+e.message);}
-
+    try {
+      const health={errors,keywords:await loadJson("ads_keywords_health",{}),placements:await loadJson("ads_placements_health",{})};
+      const {report,hypotheses}=analyseAds({today:mskDate(0),at:snapshot.takenAt,campaigns,health,
+        daily:await loadJson("ads_daily",{}),journal:await loadJson("ads_journal",[]),
+        keywords:await loadJson("ads_keywords",{}),placements:await loadJson("ads_placements",{}),
+        prior:await loadJson("ads_hypotheses",{}),costs:JSON.parse(process.env.ADS_UNIT_ECONOMICS||"{}"),
+        limits:JSON.parse(process.env.ADS_SIMULATION_LIMITS||"{}")});
+      await saveJson("ads_hypotheses",hypotheses);
+      await saveJson("ads_analysis_latest",report);
+      const archive=await loadJson("ads_analysis_days",{});
+      archive[report.through]={at:report.at,total:report.total,complete:report.complete,
+        cards:report.cards.map(c=>({nm:c.nm,week:c.current,day:c.yesterday,flags:c.flags}))};
+      for(const day of Object.keys(archive).sort().slice(0,-90))delete archive[day];
+      await saveJson("ads_analysis_days",archive);
+      await saveJson("ads_analysis_health",{at:report.at,cards:report.cards.length,observations:Object.keys(hypotheses).length,mode:report.mode});
+    } catch(e) {errors.push("analysis failed");console.error("ads analysis failed",e.name);}
     await saveJson("ads_overview_latest",snapshot);
 
     return { takenAt: snapshot.takenAt, campaigns: campaigns.length, newEvents: events.length, errors: errors };
@@ -413,7 +429,7 @@ module.exports = function initAdsAgent(deps) {
         if (pt > 0 && ct <= 0) {
           ev.push({ at: at, type: "budget_zero", campaignId: c.id, name: c.name, old: pt, new: ct, text: label(c) + ": бюджет закончился (было " + pt + " ₽)" });
         } else if (ct - pt >= 1 && ct > pt) {
-          ev.push({ at: at, type: "budget_topup", campaignId: c.id, name: c.name, old: pt, new: ct, text: label(c) + ": бюджет пополнен " + pt + " → " + ct + " ₽" });
+          ev.push({ at: at, type: "budget_topup", campaignId: c.id, name: c.name, old: pt, new: ct, text: label(c) + ": рост остатка бюджета (возможное пополнение) " + pt + " → " + ct + " ₽" });
         }
       }
     });
@@ -617,7 +633,7 @@ module.exports = function initAdsAgent(deps) {
   });
 
   // Оценка ключей по всей воронке за период: GET /api/ads/keywords?nm=1870044934&days=7&maxCpo=217
-  // maxCpo — предельная цена заказа (₽), при которой маржа ещё не ниже целевой (по умолчанию 217).
+  // maxCpo — предельная цена заказа (₽), при которой маржа ещё не ниже целевой (задаётся явно).
   // Вердикты: «мало данных» (меньше 30 кликов и меньше половины maxCpo расхода), «убрать» (0 заказов при расходе ≥1,5×maxCpo
   // или ≥30 кликов без корзин), «дорого» (цена заказа выше maxCpo), «хороший» (цена заказа ≤ 70% maxCpo, заказов ≥2),
   // «норма» (остальное). Вердикты — подсказки, а не приказ: смысл фразы (релевантность) проверяйте глазами.
@@ -625,10 +641,10 @@ module.exports = function initAdsAgent(deps) {
     try {
       const nm = Number(req.query.nm) || null;
       const days = Math.max(1, Math.min(60, Number(req.query.days) || 7));
-      const maxCpo = Number(req.query.maxCpo) || 217;
+      const maxCpo = Number(req.query.maxCpo)>0 ? Number(req.query.maxCpo) : null;
       const since = mskDate(days - 1);
       const store = await loadJson("ads_keywords", {});
-      const agg = {};
+      const agg = Object.create(null);
       Object.keys(store).forEach(function (k) {
         const r = store[k];
         if (r.date < since || (nm && r.nm !== nm)) return;
@@ -641,7 +657,8 @@ module.exports = function initAdsAgent(deps) {
         const a = agg[q];
         const cpo = a.o ? a.sp / a.o : null;
         let verdict = "норма";
-        if (a.c < 30 && a.sp < maxCpo * 0.5) verdict = "мало данных";
+        if (maxCpo === null) verdict = "нет целевой цены заказа";
+        else if (a.c < 30 && a.sp < maxCpo * 0.5) verdict = "мало данных";
         else if ((a.o === 0 && a.sp >= maxCpo * 1.5) || (a.c >= 30 && a.a === 0)) verdict = "убрать";
         else if (cpo !== null && cpo > maxCpo) verdict = "дорого";
         else if (cpo !== null && cpo <= maxCpo * 0.7 && a.o >= 2) verdict = "хороший";
@@ -698,9 +715,175 @@ module.exports = function initAdsAgent(deps) {
     }, 30 * 60 * 1000);
   }, 2 * 60 * 1000);
 
+  app.get("/api/ads/analysis", requireApiKey, async (req,res)=>{
+    try { res.json(await loadJson("ads_analysis_latest",null)); } catch(e){res.status(500).json({error:"analysis unavailable"});}
+  });
   // таблица позиций «свои карточки × конкуренты» для сайта (отдельный файл)
   try { require("./competitors-table")({ app: app, loadJson: loadJson, saveJson: saveJson, requireApiKey: requireApiKey }); }
   catch (e) { console.error("competitors-table init failed:", e.message); }
 
   console.log("ads-agent initialised");
 };
+
+// Server-side analysis, pure functions. No WB write operations.
+function analyseAds({today,daily,placements,keywords,journal,campaigns,costs={},limits={},prior={},at,health={}}){
+  const shift=(day,n)=>new Date(Date.parse(day)+n*86400000).toISOString().slice(0,10);
+  const local=t=>new Date(Date.parse(t)+10800000).toISOString().slice(0,10);
+  const round=x=>Math.round(x*100)/100;
+  const ratio=(n,d,m=1)=>d>0?round(n*m/d):null;
+  const base=()=>({spend:0,orders:0,revenue:0,views:0,clicks:0,atbs:0});
+  function add(t,r){
+    for(const k of Object.keys(base()))t[k]+=Number(r[k])||0;
+    return t;
+  }
+  function metrics(t){
+    const {spend:s,orders:o,revenue:r,views:v,clicks:c,atbs:a}=t;
+    return {...t,spend:round(s),revenue:round(r),ctr:ratio(c,v,100),cpc:ratio(s,c),cartPct:ratio(a,c,100),
+      orderPct:ratio(o,c,100),cpo:ratio(s,o),drr:ratio(s,r,100)};
+  }
+  const rows=Object.values(daily);
+  const active=new Set(campaigns.filter(x=>x.status===9).flatMap(x=>x.bids.map(b=>String(b.nmID))));
+  const sum=(list)=>metrics(list.reduce(add,base()));
+  const inRange=(r,start,end)=>r.date>=start&&r.date<end;
+  const week=shift(today,-7),prev=shift(today,-14),yesterday=shift(today,-1);
+  const cards={},shared=[];
+  for(const nm of active)cards[nm]=[];
+  for(const r of rows.filter(r=>inRange(r,prev,shift(today,1)))){
+    if(r.nm?.length!==1){shared.push(r);continue;}
+    (cards[r.nm[0]]??=[]).push(r);
+  }
+  const perDay=Array.from({length:14},(_,i)=>{
+    const date=shift(prev,i),list=rows.filter(r=>r.date===date);
+    return {date,records:list.length,...sum(list)};
+  });
+  const complete=perDay.every(x=>x.records>0);
+  const transactions=journal.filter(e=>e.at&&local(e.at)>=prev);
+  const zones=Object.values(placements).filter(r=>inRange(r,week,today));
+  const terms=Object.values(keywords).filter(r=>inRange(r,week,today));
+  const summaries=[],actions=[],observations={...prior};
+  const window=(list,start,end)=>sum(list.filter(r=>inRange(r,start,end)));
+  const total=window(rows,week,today);
+  const portfolioToday=window(rows,today,shift(today,1));
+  for(const [nm,list] of Object.entries(cards)){
+    const current=window(list,week,today),previous=window(list,prev,week);
+    const yesterdayStats=window(list,yesterday,today),now=window(list,today,shift(today,1));
+    const related=campaigns.filter(c=>c.bids.some(b=>String(b.nmID)===nm));
+    const byCampaign=related.map(c=>({id:c.id,status:c.status,model:c.paymentType,
+      bid:c.bids.find(b=>String(b.nmID)===nm),search:c.search,recommendations:c.recommendations,
+      budget:c.budget?.total??null,currency:c.budget?.currency??null,
+      week:window(list.filter(r=>r.id===c.id),week,today),today:window(list.filter(r=>r.id===c.id),today,shift(today,1))}));
+    const config=costs[nm];
+    // Inputs in RUB per order, P(buyout) in [0,1]. Exclude advertising from margin.
+    let economics=null;
+    if(config&&[config.margin,config.buyout,config.returnLoss,config.target].every(Number.isFinite)
+       &&config.buyout>=0&&config.buyout<=1&&config.returnLoss>=0&&config.target>=0){
+      const net=config.margin*config.buyout-config.returnLoss*(1-config.buyout);
+      economics={breakEvenCpo:round(net),maxCpo:round(net-config.target),estimatedContribution:round(net*current.orders-current.spend)};
+    }
+    const group={},qMap=new Map();
+    for(const r of zones)if(String(r.nm)===nm){
+      const key=r.zone+"/"+r.type;
+      add(group[key]??=base(),{spend:r.sp,orders:r.o,revenue:r.revenue,views:r.v,clicks:r.c,atbs:r.a});
+    }
+    const direct=sum(Object.entries(group).filter(([k])=>k.endsWith("/direct")).map(([,v])=>v));
+    const directAligned=current.spend>0&&Math.abs(direct.spend-current.spend)<0.1&&health.placements?.pending===false;
+    if(economics){
+      economics.estimatedContribution=directAligned?round(economics.breakEvenCpo*direct.orders-direct.spend):null;
+      economics.basis="direct_orders_only";
+    }
+    for(const r of terms)if(String(r.nm)===nm){
+      const key=r.id+"|"+r.q;
+      if(!qMap.has(key))qMap.set(key,{...base(),campaign:r.id,query:r.q,weight:0,positions:0});
+      const q=qMap.get(key);
+      add(q,{spend:r.sp,orders:r.o,views:r.v,clicks:r.c,atbs:r.a});
+      if(r.pos>0){q.weight+=r.v;q.positions+=r.pos*r.v;}
+    }
+    const clusters=[...qMap.values()].map(q=>{
+      const {weight,positions,revenue,drr,...m}=metrics(q);
+      const flag=q.orders===0&&q.clicks>=30&&q.spend>0?"review_zero_orders":
+        q.orders>=5&&economics?(m.cpo>economics.maxCpo?"above_target":"within_target"):"observe";
+      return {...m,position:ratio(positions,weight),flag};
+    }).sort((a,b)=>b.spend-a.spend);
+    const flags=[];
+    if(!list.length)flags.push("no_single_sku_data");
+    if(list.some(x=>x.date>=week&&x.orders&&!x.spend))flags.push("orders_without_same_day_spend");
+    if(current.spend&&current.orders===0)flags.push("spend_without_orders");
+    if(previous.views>=1000&&current.views>=1000&&current.ctr<previous.ctr*0.8)flags.push("ctr_down_20pct");
+    if(current.orders>=10&&current.drr>total.drr*1.5&&total.drr>0)flags.push("high_relative_drr");
+    if(economics&&directAligned&&(!direct.orders||direct.cpo>economics.maxCpo))flags.push("above_cpo_target");
+    if(!economics)flags.push("missing_unit_economics");
+    const sku={nm,card:list.at(-1)?.card?.[0]||byCampaign[0]?.bid.vendorCode,previous,current,yesterday:yesterdayStats,today:now,
+      campaigns:byCampaign,direct,directAligned,economics,flags,placements:Object.fromEntries(Object.entries(group).map(([k,v])=>[k,metrics(v)])),
+      clusterCount:clusters.length,topClusters:clusters.slice(0,10),reviewClusters:clusters.filter(x=>x.flag==="review_zero_orders").slice(0,10)};
+    summaries.push(sku);
+    for(const c of byCampaign.filter(c=>c.status===9||c.status===11)){
+      const reasons=[];
+      const cap=limits.campaigns?.[c.id];
+      if(!economics||!directAligned||!direct.orders||direct.cpo>economics.maxCpo)reasons.push("economics");
+      if(!complete||flags.includes("orders_without_same_day_spend")||!c.week.orders||c.week.orders<10||c.week.cpo>economics?.maxCpo)reasons.push("evidence");
+      if(c.budget==null||c.currency!=="RUB")reasons.push("budget_unknown");
+      if(![cap,limits.daily,limits.step].every(n=>Number.isFinite(n)&&n>0))reasons.push("no_limits");
+      if(c.status!==9)reasons.push("paused");
+      if(related.find(x=>x.id===c.id).bids.length!==1)reasons.push("shared");
+      if(health.errors?.length||!list.some(r=>r.id===c.id&&r.date===today))reasons.push("data_quality");
+      const amount=reasons.length?0:Math.max(0,Math.floor(Math.min(limits.step,cap-c.today.spend-c.budget,
+          limits.daily-portfolioToday.spend-actions.reduce((s,a)=>s+a.amount,0)-campaigns.reduce((s,a)=>s+(a.budget?.total||0),0))));
+      actions.push({campaign:c.id,nm,mode:"simulation",amount:c.budget===0?amount:0,reasons});
+    }
+    // Daily, falsifiable forecasts. Evaluation uses the next two complete days.
+    if(current.views>=1000&&current.spend>0&&complete){
+      const metric=flags.includes("ctr_down_20pct")?"ctr":current.orders>=10?"cpo":null;
+      if(metric){
+        const id=today+"|forecast|"+nm;
+        const baseline=current[metric];
+        observations[id]??={nm,day:today,kind:"forecast",metric,baseline,
+          prediction:"within_20pct",state:"pending",previous:previous[metric]};
+      }
+    }
+    for(const [id,h] of Object.entries(observations)){
+      if(h.kind!=="forecast"||h.nm!==nm||h.state!=="pending"||shift(h.day,2)>today)continue;
+      const end=shift(h.day,2),actual=window(list,h.day,end);
+      const changed=transactions.some(x=>["status","placements","bid"].includes(x.type)&&
+        related.some(c=>c.id===x.campaignId)&&local(x.at)>=h.day&&local(x.at)<end);
+      const value=actual[h.metric];
+      const enough=[h.day,shift(h.day,1)].every(day=>list.some(r=>r.date===day))&&
+        (h.metric==="ctr"?actual.views>=500:actual.orders>=5);
+      observations[id]={...h,value,state:!enough?"insufficient":changed?"confounded":
+        Math.abs(value-h.baseline)<=h.baseline*0.2?"supported":"missed"};
+    }
+    // A detected bid change is an observation, never evidence of causality.
+    for(const e of transactions.filter(e=>e.type==="bid"&&String(e.nmID)===nm&&local(e.at)>=week)){
+      const id=e.at+"|"+e.campaignId+"|"+nm;
+      const day=local(e.at),start=shift(day,-2),end=shift(day,3);
+      const events=transactions.filter(x=>x!==e&&related.some(c=>c.id===x.campaignId)&&
+        ["bid","status","placements","payment_type"].includes(x.type)&&inRange({date:local(x.at)},start,end));
+      const data=list.filter(r=>r.id===e.campaignId);
+      const before=window(data,start,day),after=window(data,shift(day,1),end);
+      const days=[-2,-1,1,2].every(n=>data.some(r=>r.date===shift(day,n)));
+      const state=today<end?"pending":events.length?"confounded":!days||!before.orders||!after.orders?"insufficient":"observed";
+      observations[id]={nm,campaign:e.campaignId,at:e.at,old:e.old,new:e.new,before,after,state,otherChanges:events.length,
+        deltaCpo:state==="observed"?round(after.cpo-before.cpo):null};
+    }
+  }
+  const hypotheses=Object.fromEntries(Object.entries(observations).sort(([a],[b])=>a.localeCompare(b)).slice(-1000));
+  return {hypotheses,report:{at,mode:"simulation",from:week,through:yesterday,health,complete,perDay,total,
+    previous:window(rows,prev,week),today:portfolioToday,sharedWeek:window(shared,week,today),
+    cards:summaries.sort((a,b)=>b.current.spend-a.current.spend),actions}};
+}
+
+// Preserve the existing site and scan snapshot schema while reading WB v3.
+function fromAdvertV3(a){
+  const pl=a.settings?.placements||[];
+  const combined=pl.includes("combined");
+  const nms=a.nms.map(n=>{
+    const values=Object.fromEntries((n.bids||[]).map(b=>[b.type,b.value]));
+    return {nm_id:n.nmId,subject:n.subject,bids_kopecks:{
+      recommendations:values.recommendations??values.combined??0,
+      search:values.search??values.combined??0}};
+  });
+  return {...a,id:a.advertId,bid_type:combined?"unified":"manual",nm_settings:nms,
+    settings:{...a.settings,payment_type:a.settings.paymentType,
+      placements:{search:combined||pl.includes("search"),recommendations:combined||pl.includes("recommendations")}}};
+}
+module.exports.fromAdvertV3=fromAdvertV3;
+module.exports.analyseAds=analyseAds;
