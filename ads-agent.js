@@ -16,7 +16,7 @@ module.exports = function initAdsAgent(deps) {
   const COUNT_URL = ADV + "/adv/v1/promotion/count";
   const ADVERTS_URL = ADV + "/api/advert/v2/adverts";
   const BALANCE_URL = ADV + "/adv/v1/balance";
-  const BUDGET_URL = ADV + "/adv/v1/budget";
+  const BUDGET_URL = ADV + "/api/advert/v2/budget";
   const FULLSTATS_URL = ADV + "/adv/v3/fullstats";
   const FUNNEL_URL = "https://seller-analytics-api.wildberries.ru/api/analytics/v3/sales-funnel/products";
 
@@ -119,16 +119,7 @@ module.exports = function initAdsAgent(deps) {
       else errors.push("balance " + b.status + ": " + b.text);
     } catch (e) { errors.push("balance: " + e.message); }
 
-    // 4) бюджет каждой кампании
-    for (const c of campaigns) {
-      if (!isRelevant(c)) continue;
-      try {
-        const b = await getJson(BUDGET_URL + "?id=" + c.id);
-        if (b.ok && b.json) c.budget = { cash: num(b.json.cash), netting: num(b.json.netting), total: num(b.json.total) };
-        else errors.push("budget " + c.id + " " + b.status);
-      } catch (e) { errors.push("budget " + c.id + ": " + e.message); }
-      await sleep(300);
-    }
+    await budgets(campaigns.filter(isRelevant),errors);
 
     // 5) статистика за последние 3 дня (у WB лимит 1 запрос в минуту)
     let statsRaw = null;
@@ -248,7 +239,7 @@ module.exports = function initAdsAgent(deps) {
     try {
       const daily = await loadJson("ads_daily", {});
       campaigns.forEach(function (c) {
-        if (!c.stats || !c.stats.days) return;
+        if (!c.stats || c.stats.stale || !c.stats.days) return;
         c.stats.days.forEach(function (d) {
           daily[d.date + "|" + c.id] = {
             date: d.date, id: c.id, pt: c.paymentType,
@@ -283,41 +274,87 @@ module.exports = function initAdsAgent(deps) {
     } catch (e) { errors.push("hourly: " + e.message); }
 
     // ключевые фразы внутри кампаний (WB normquery): копим по дням, чтобы оценивать ключи по всей воронке.
-    try { await collectKeywords(campaigns, errors); } catch (e) { errors.push("keywords: " + e.message); }
+    try { await collectKeywords(campaigns.filter(isRelevant), errors); } catch (e) { errors.push("keywords: " + e.message); }
+    try { await refreshReports(campaigns.filter(isRelevant),errors,false); } catch(e){errors.push("placements: "+e.message);}
+
+    await saveJson("ads_overview_latest",snapshot);
 
     return { takenAt: snapshot.takenAt, campaigns: campaigns.length, newEvents: events.length, errors: errors };
   }
 
-  // Сбор статистики по ключам: не чаще раза в 3 часа, только по кампаниям с активностью за последние 2 дня.
-  // Ключ записи: дата|кампания|nm|фраза. Сегодняшний и вчерашний день перезаписываются свежими значениями.
-  let lastKwAt = 0;
-  async function collectKeywords(campaigns, errors, force) {
-    if (!force && Date.now() - lastKwAt < 3 * 3600 * 1000) return;
-    lastKwAt = Date.now();
-    const from = mskDate(1), to = mskDate(0);
-    const store = await loadJson("ads_keywords", {});
-    let calls = 0;
-    for (const c of campaigns) {
-      const act = (c.stats && c.stats.days || []).some(function (d) { return (d.date === from || d.date === to) && (d.views || d.spend); });
-      if (!act) continue;
-      for (const b of (c.bids || [])) {
-        for (const day of [from, to]) {
-          if (calls++ > 0) await new Promise(function (r) { setTimeout(r, 1200); });
-          const r = await wbFetch(ADV + "/adv/v0/normquery/stats", { method: "POST", headers: Object.assign({ "Content-Type": "application/json" }, headers()), body: JSON.stringify({ from: day, to: day, items: [{ advert_id: c.id, nm_id: b.nmID }] }) });
-          if (!r.ok) { errors.push("normquery " + c.id + " " + r.status); if (r.status === 429) return; continue; }
-          let j = null; try { j = await r.json(); } catch (e) { continue; }
-          ((j && j.stats) || []).forEach(function (s) {
-            (s.stats || []).forEach(function (k) {
-              store[day + "|" + c.id + "|" + b.nmID + "|" + k.norm_query] = { date: day, id: c.id, nm: b.nmID, q: k.norm_query, v: k.views || 0, c: k.clicks || 0, sp: k.spend || 0, a: k.atbs || 0, o: k.orders || 0, pos: k.avg_pos, cpm: k.cpm };
-            });
-          });
-        }
-      }
-    }
-    const keys = Object.keys(store).sort();
-    if (keys.length > 40000) keys.slice(0, keys.length - 40000).forEach(function (k) { delete store[k]; });
-    await saveJson("ads_keywords", store);
+  // Read-only WB reporting calls. Persist progress after each batch, including rate limits.
+  function postReport(url, payload) {
+    return getJson(url, {method:"POST", headers:{...headers(),"Content-Type":"application/json"}, body:JSON.stringify(payload)});
   }
+  async function budgets(campaigns, errors) {
+    for(let i=0;i<campaigns.length;i+=50){
+      if(i) await sleep(6100);
+      const batch=campaigns.slice(i,i+50);
+      try {
+        const r=await postReport(BUDGET_URL,{advertIds:batch.map(c=>c.id)});
+        if(!r.ok || !Array.isArray(r.json?.adverts)){errors.push("budget "+r.status); continue;}
+        for(const c of batch){
+          const b=r.json.adverts.find(x=>Number(x.advertId)===c.id);
+          if(num(b?.total)===null){errors.push("budget missing "+c.id); continue;}
+          c.budget={currency:b.currency,total:b.total};
+        }
+      } catch(e){errors.push("budget: "+e.message);}
+    }
+  }
+
+  let kwBusy=false;
+  async function collectKeywords(campaigns, errors, force){
+    if(kwBusy) return;
+    kwBusy=true;
+    try { await refreshReports(campaigns,errors,true,force); }
+    finally {kwBusy=false;}
+  }
+  async function refreshReports(campaigns,errors,kw,force=false){
+    const key=kw?"ads_keywords":"ads_placements";
+    const healthKey=key+"_health";
+    const prev=await loadJson(healthKey,{});
+    const now=Date.now();
+    if(!force && now-Date.parse(prev.success)<(kw?3:1)*3600000 && !prev.pending)return;
+    const health={...prev,attempt:new Date().toISOString(),error:null};
+    const store=await loadJson(key,{});
+    const to=mskDate(0), from=mskDate(!prev.success || prev.pending ? 14 : 3);
+    const targets=campaigns.filter(c=>[9,11,7].includes(c.status));
+    const items=kw?targets.flatMap(c=>c.bids.map(b=>({advertId:c.id,nmId:b.nmID}))):targets.map(c=>c.id);
+    const size=kw?100:50;
+    let count=0;
+    try {
+      if(!items.length) throw Error("no targets");
+      const batches=[];
+      for(let i=0;i<items.length;i+=size)batches.push(items.slice(i,i+size));
+      for(let i=0;i<batches.length;i++){
+        if(i) await sleep(kw?6200:20500);
+        const batch=batches[i];
+        const r=kw?await postReport(ADV+"/adv/v1/normquery/stats",{from,to,items:batch}):
+          await getJson(ADV+"/api/advert/v4/fullstats?advertIds="+batch.join(",")+"&beginDate="+from+"&endDate="+to);
+        const data=r.json?.[kw?"items":"rows"];
+        if(!r.ok || !Array.isArray(data))throw Error("HTTP "+r.status+" batch "+(i+1));
+        const add=(a,date,k)=>{
+          const id=Number(a.advertId),nm=Number(a.nmId);
+          if(!id||!nm||!date||!k||(kw&&!k.normQuery))throw Error("unexpected report shape");
+          const row={date,id,nm,v:k.views||0,c:k.clicks||0,sp:(kw?k.spend:k.sum)||0,a:k.atbs||0,o:k.orders||0,pos:k.avgPos??null};
+          if(kw)Object.assign(row,{q:k.normQuery,cpm:k.cpm});
+          else Object.assign(row,{zone:k.placement,type:k.conversionType,revenue:k.sumPrice||0,units:k.shks||0,canceled:k.canceled||0,currency:k.currency});
+          store[[date,id,nm,kw?k.normQuery:k.placement+"|"+k.conversionType].join("|")]=row;
+          count++;
+        };
+        for(const a of data){
+          if(kw){for(const d of a.dailyStats||[])add(a,d.date,d.stat);}
+          else add(a,a.date,a);
+        }
+        const keys=Object.keys(store).sort();
+        for(const k of keys.slice(0,Math.max(0,keys.length-40000)))delete store[k];
+        await saveJson(key,store);
+      }
+      Object.assign(health,{success:health.attempt,from,to,pending:false});
+    }catch(e){health.error=e.message;health.pending=true;errors.push(key+" "+e.message);}
+    await saveJson(healthKey,{...health,count,targets:items.length,stored:Object.keys(store).length});
+  }
+
 
   // ---- сравнение двух снимков → события журнала ---------------------------
   function diff(prev, next) {
@@ -463,7 +500,7 @@ module.exports = function initAdsAgent(deps) {
       const b = await getJson(BALANCE_URL);
       out.balance = { status: b.status, body: b.json || b.text };
       const id = Number(req.query.id) || 41084042;
-      const bu = await getJson(BUDGET_URL + "?id=" + id);
+      const bu = await postReport(BUDGET_URL,{advertIds:[id]});
       out.budget = { status: bu.status, body: bu.json || bu.text };
       const nm = Number(req.query.nm) || 1852030916;
       const f = await getJson(FUNNEL_URL, {
@@ -621,13 +658,13 @@ module.exports = function initAdsAgent(deps) {
   // GET /api/ads/keywords-probe?id=41172979&nm=1870044934&from=2026-11-27&to=2026-11-27
   app.get("/api/ads/keywords-probe", requireApiKey, async function (req, res) {
     try {
-      const body = { from: String(req.query.from), to: String(req.query.to), items: [{ advert_id: Number(req.query.id), nm_id: Number(req.query.nm) }] };
-      const r = await wbFetch(ADV + "/adv/v0/normquery/stats", { method: "POST", headers: Object.assign({ "Content-Type": "application/json" }, headers()), body: JSON.stringify(body) });
+      const body = { from: String(req.query.from), to: String(req.query.to), items: [{ advertId: Number(req.query.id), nmId: Number(req.query.nm) }] };
+      const r = await wbFetch(ADV + "/adv/v1/normquery/stats", { method: "POST", headers: Object.assign({ "Content-Type": "application/json" }, headers()), body: JSON.stringify(body) });
       const t = await r.text();
       let j = null; try { j = JSON.parse(t); } catch (e) {}
-      if (j && Array.isArray(j.stats)) {
+      if (j && Array.isArray(j.items)) {
         const rows = [];
-        j.stats.forEach(function (s) { (s.stats || []).forEach(function (k) { rows.push({ q: k.norm_query, views: k.views, clicks: k.clicks, ctr: k.ctr, cpc: k.cpc, cpm: k.cpm, spend: k.spend, atbs: k.atbs, orders: k.orders, pos: k.avg_pos }); }); });
+        j.items.forEach(function (s) { (s.dailyStats || []).forEach(function (d) { const k=d.stat; rows.push({ date:d.date, q: k.normQuery, views: k.views, clicks: k.clicks, ctr: k.ctr, cpc: k.cpc, cpm: k.cpm, spend: k.spend, atbs: k.atbs, orders: k.orders, pos: k.avgPos }); }); });
         return res.json({ status: r.status, count: rows.length, rows: rows });
       }
       res.json({ status: r.status, body: t.slice(0, 4000) });
